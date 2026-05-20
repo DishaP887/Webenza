@@ -707,6 +707,23 @@ function switchPlt(cId, pId, el) {
   document.querySelectorAll(`#pltpanels_${cId} .plt-panel`).forEach(p=>p.classList.remove('active'));
   el.classList.add('active');
   document.getElementById(`pp_${cId}_${pId}`)?.classList.add('active');
+
+  // Re-render charts now that the panel is visible
+  const key=`${cId}_${pId}`;
+  const d=pdata[cId]?.[pId];
+  if(d?.rows?.length){
+    setTimeout(()=>{
+      // Resize all existing charts in this panel
+      if(charts[key]){
+        charts[key].forEach(c=>{ try{ c.resize(); }catch(e){} });
+      } else {
+        // Charts were never rendered — render them now
+        const {numCols,catCols}=classify(d.headers,d.rows);
+        const platform=PLATFORMS.find(p=>p.id===pId);
+        renderCharts(key, filtered[key]||d.rows, numCols, catCols, platform);
+      }
+    }, 80);
+  }
 }
 
 // ══════════════════════════════════════════════════════
@@ -912,26 +929,84 @@ function addChart(container,key,title,sub,type,labels,datasets,full=false,isDoug
   box.className='chart-box'+(full?' full':'')+' anim';
   const id='cv_'+key+'_'+Math.random().toString(36).slice(2);
   box.innerHTML=`<div class="cb-title">${title}</div><div class="cb-sub">${sub}</div>
-    <div class="chart-wrap${full?' tall':''}"><canvas id="${id}"></canvas></div>`;
+    <div class="chart-wrap${full?' tall':''}">
+      <canvas id="${id}"></canvas>
+      <div id="err_${id}" style="display:none;position:absolute;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:8px;color:#8a837a;font-size:13px;">
+        <span>Chart failed to render.</span>
+        <button onclick="retryChart('${id}')" style="padding:5px 14px;border:1px solid #e2ddd8;border-radius:7px;background:#fff;cursor:pointer;font-family:inherit;font-size:12px;">Retry</button>
+      </div>
+    </div>`;
   container.appendChild(box);
-  requestAnimationFrame(()=>{
-    const canvas=document.getElementById(id); if(!canvas) return;
+
+  // Store chart config for retry
+  box.dataset.chartConfig = JSON.stringify({key,title,sub,type,labels,datasets,full,isDoughnut,isHorizontal});
+
+  function tryRender(attempt=0){
+    const canvas=document.getElementById(id);
+    if(!canvas){ if(attempt<10) setTimeout(()=>tryRender(attempt+1),100); return; }
+
+    // Check canvas has actual dimensions (fails if panel is hidden)
+    const rect=canvas.getBoundingClientRect();
+    const hasSize = rect.width>0 || canvas.offsetWidth>0 || canvas.closest('.plt-panel.active');
+    if(!hasSize && attempt<20){ setTimeout(()=>tryRender(attempt+1),150); return; }
+
+    try {
+      // Destroy any existing chart on this canvas
+      const existing=Chart.getChart(canvas);
+      if(existing) existing.destroy();
+
+      const opts={
+        responsive:true, maintainAspectRatio:false,
+        animation:{duration:400},
+        plugins:{
+          legend:isDoughnut
+            ?{position:'right',labels:{color:'#8a837a',font:{size:11},boxWidth:10,padding:10}}
+            :{display:datasets.length>1,labels:{color:'#8a837a',font:{size:11},boxWidth:10}},
+          tooltip:{backgroundColor:'#1a1714',titleColor:'#f7f6f2',bodyColor:'#8a837a',borderColor:'#333',borderWidth:1,padding:9,cornerRadius:8}
+        },
+        scales:isDoughnut?{}:{
+          x:{grid:{color:'#e2ddd8'},ticks:{color:'#8a837a',font:{size:11},maxRotation:45}},
+          y:{grid:{color:'#e2ddd8'},ticks:{color:'#8a837a',font:{size:11}}}
+        }
+      };
+      if(isHorizontal) opts.indexAxis='y';
+      const chart=new Chart(canvas.getContext('2d'),{type,data:{labels,datasets},options:opts});
+      if(!charts[key]) charts[key]=[];
+      charts[key].push(chart);
+    } catch(e){
+      console.warn('Chart render error:',e);
+      if(attempt<5){ setTimeout(()=>tryRender(attempt+1),300); }
+    }
+  }
+
+  setTimeout(()=>tryRender(), 50);
+}
+
+// Called by Retry button
+function retryChart(id){
+  const canvas=document.getElementById(id); if(!canvas) return;
+  const box=canvas.closest('.chart-box'); if(!box) return;
+  try {
+    const cfg=JSON.parse(box.dataset.chartConfig||'{}');
+    const existing=Chart.getChart(canvas);
+    if(existing) existing.destroy();
     const opts={
-      responsive:true,maintainAspectRatio:false,
+      responsive:true,maintainAspectRatio:false,animation:{duration:400},
       plugins:{
-        legend:isDoughnut?{position:'right',labels:{color:'#8a837a',font:{size:11},boxWidth:10,padding:10}}:{display:datasets.length>1,labels:{color:'#8a837a',font:{size:11},boxWidth:10}},
+        legend:cfg.isDoughnut?{position:'right',labels:{color:'#8a837a',font:{size:11},boxWidth:10,padding:10}}:{display:(cfg.datasets||[]).length>1,labels:{color:'#8a837a',font:{size:11},boxWidth:10}},
         tooltip:{backgroundColor:'#1a1714',titleColor:'#f7f6f2',bodyColor:'#8a837a',borderColor:'#333',borderWidth:1,padding:9,cornerRadius:8}
       },
-      scales:isDoughnut?{}:{
+      scales:cfg.isDoughnut?{}:{
         x:{grid:{color:'#e2ddd8'},ticks:{color:'#8a837a',font:{size:11}}},
         y:{grid:{color:'#e2ddd8'},ticks:{color:'#8a837a',font:{size:11}}}
       }
     };
-    if(isHorizontal) opts.indexAxis='y';
-    const chart=new Chart(canvas.getContext('2d'),{type,data:{labels,datasets},options:opts});
-    if(!charts[key]) charts[key]=[];
-    charts[key].push(chart);
-  });
+    if(cfg.isHorizontal) opts.indexAxis='y';
+    const chart=new Chart(canvas.getContext('2d'),{type:cfg.type,data:{labels:cfg.labels,datasets:cfg.datasets},options:opts});
+    if(!charts[cfg.key]) charts[cfg.key]=[];
+    charts[cfg.key].push(chart);
+    toast('Chart rendered ✓','success');
+  } catch(e){ toast('Retry failed: '+e.message,'error'); }
 }
 
 // ══════════════════════════════════════════════════════
